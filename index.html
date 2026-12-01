@@ -1222,6 +1222,146 @@ _pyde_speech_mod.__all__ = ['say', 'speak', 'stop', 'voices']
 sys.modules['speech'] = _pyde_speech_mod
 `;
 
+/* Music: simple note sequencing with Web Audio oscillators, exposed to Python
+   as `import music`. Each note is scheduled on the audio clock rather than
+   played "now", so a program queues a whole tune instantly and the browser
+   plays it in the background - even if the program goes on to hog the page. */
+let _audioCtx = null, _musicGain = null, _musicNext = 0, _musicWave = 'sine', _musicVol = 0.3;
+const _musicVoices = new Set();
+function _getAudioCtx() {
+  if (!_audioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) throw new Error('Music is not supported in this browser');
+    _audioCtx = new AC();
+    _musicGain = _audioCtx.createGain();
+    _musicGain.gain.value = _musicVol;
+    _musicGain.connect(_audioCtx.destination);
+  }
+  if (_audioCtx.state === 'suspended') _audioCtx.resume();
+  return _audioCtx;
+}
+window._pydeNote = function (freq, secs) {
+  const ctx = _getAudioCtx();
+  const start = Math.max(_musicNext, ctx.currentTime + 0.03);
+  _musicNext = start + secs;
+  if (freq <= 0) return; // a rest: just moves the clock on
+  if (_musicVoices.size >= 3000) throw new Error('Too many notes queued at once');
+  const osc = ctx.createOscillator();
+  const env = ctx.createGain();
+  osc.type = _musicWave;
+  osc.frequency.value = freq;
+  const att = Math.min(0.01, secs / 4), rel = Math.min(0.04, secs / 4);
+  env.gain.setValueAtTime(0, start);
+  env.gain.linearRampToValueAtTime(1, start + att);
+  env.gain.setValueAtTime(1, start + secs - rel);
+  env.gain.linearRampToValueAtTime(0, start + secs);
+  osc.connect(env);
+  env.connect(_musicGain);
+  osc.start(start);
+  osc.stop(start + secs + 0.01);
+  _musicVoices.add(osc);
+  osc.onended = () => { _musicVoices.delete(osc); osc.disconnect(); env.disconnect(); };
+};
+window._pydeMusicStop = function () {
+  _musicVoices.forEach(osc => { try { osc.stop(); } catch (e) { /* already stopped */ } });
+  _musicNext = 0;
+};
+window._pydeMusicWave = function (name) { _musicWave = name; };
+window._pydeMusicVolume = function (v) {
+  _musicVol = v;
+  if (_musicGain) _musicGain.gain.value = v;
+};
+/* Same iOS rule as speech: audio has to be unlocked from inside a tap, so a
+   Run click on code that mentions music creates and resumes the context. */
+function unlockMusic() { try { _getAudioCtx(); } catch (e) { /* surfaces when a note is played */ } }
+const MUSIC_MODULE_SRC = `
+import sys, types, re
+import js as _js
+
+_PYDE_NOTE_RE = re.compile(r'^([A-Ga-g])([#b]?)(-?[0-9]+)?$')
+_PYDE_SEMITONES = {'C': 0, 'D': 2, 'E': 4, 'F': 5, 'G': 7, 'A': 9, 'B': 11}
+_PYDE_MUSIC = {'bpm': 120.0}
+
+def _pyde_music_midi(pitch):
+    if isinstance(pitch, str):
+        m = _PYDE_NOTE_RE.match(pitch.strip())
+        if not m:
+            raise ValueError("Not a note name: %r - use a letter A-G, an optional # or b, then an octave, e.g. 'C4' or 'F#3'" % pitch)
+        letter, accidental, octave = m.groups()
+        midi = 12 * (int(octave if octave else 4) + 1) + _PYDE_SEMITONES[letter.upper()]
+        midi += 1 if accidental == '#' else -1 if accidental == 'b' else 0
+    elif isinstance(pitch, (int, float)) and not isinstance(pitch, bool):
+        midi = pitch
+    else:
+        raise TypeError("A note must be a name like 'C4' or a MIDI number like 60, not %r" % (pitch,))
+    if not 0 <= midi <= 127:
+        raise ValueError("Note %r is outside the playable range (MIDI 0-127)" % (pitch,))
+    return midi
+
+def _pyde_music_secs(beats):
+    if isinstance(beats, bool) or not isinstance(beats, (int, float)) or beats <= 0:
+        raise ValueError("Length must be a positive number of beats, not %r" % (beats,))
+    return beats * 60.0 / _PYDE_MUSIC['bpm']
+
+def _pyde_music_note(pitch, beats=1):
+    midi = _pyde_music_midi(pitch)
+    _js._pydeNote(440.0 * 2 ** ((midi - 69) / 12), _pyde_music_secs(beats))
+
+def _pyde_music_tone(hz, beats=1):
+    if isinstance(hz, bool) or not isinstance(hz, (int, float)) or not 20 <= hz <= 20000:
+        raise ValueError("A tone's frequency must be between 20 and 20000 Hz, not %r" % (hz,))
+    _js._pydeNote(float(hz), _pyde_music_secs(beats))
+
+def _pyde_music_rest(beats=1):
+    _js._pydeNote(0, _pyde_music_secs(beats))
+
+def _pyde_music_play(notes):
+    items = notes.split() if isinstance(notes, str) else notes
+    for item in items:
+        if isinstance(item, (tuple, list)):
+            if len(item) != 2:
+                raise ValueError("Use (note, beats) pairs, e.g. ('C4', 2) - got %r" % (item,))
+            pitch, beats = item
+        else:
+            pitch, beats = item, 1
+        if pitch is None or (isinstance(pitch, str) and pitch.lower() in ('r', 'rest', '-')):
+            _pyde_music_rest(beats)
+        else:
+            _pyde_music_note(pitch, beats)
+
+def _pyde_music_tempo(bpm=None):
+    if bpm is not None:
+        if isinstance(bpm, bool) or not isinstance(bpm, (int, float)) or not 20 <= bpm <= 400:
+            raise ValueError("Tempo must be between 20 and 400 beats per minute, not %r" % (bpm,))
+        _PYDE_MUSIC['bpm'] = float(bpm)
+    return _PYDE_MUSIC['bpm']
+
+def _pyde_music_wave(name):
+    if name not in ('sine', 'square', 'triangle', 'sawtooth'):
+        raise ValueError("Wave must be 'sine', 'square', 'triangle' or 'sawtooth', not %r" % (name,))
+    _js._pydeMusicWave(name)
+
+def _pyde_music_volume(level):
+    if isinstance(level, bool) or not isinstance(level, (int, float)) or not 0 <= level <= 1:
+        raise ValueError("Volume must be between 0 and 1, not %r" % (level,))
+    _js._pydeMusicVolume(float(level))
+
+def _pyde_music_stop():
+    _js._pydeMusicStop()
+
+_pyde_music_funcs = {
+    'note': _pyde_music_note, 'tone': _pyde_music_tone, 'rest': _pyde_music_rest,
+    'play': _pyde_music_play, 'tempo': _pyde_music_tempo, 'wave': _pyde_music_wave,
+    'volume': _pyde_music_volume, 'stop': _pyde_music_stop,
+}
+_pyde_music_mod = types.ModuleType('music')
+for _name, _fn in _pyde_music_funcs.items():
+    _fn.__name__ = _name
+    setattr(_pyde_music_mod, _name, _fn)
+_pyde_music_mod.__all__ = list(_pyde_music_funcs)
+sys.modules['music'] = _pyde_music_mod
+`;
+
 /* Non-blocking input(): rewrites input() calls into `yield` points and runs
    the script as a generator, so JS can drive it and show an inline text box
    in the console at each pause instead of a popup.
@@ -1552,6 +1692,7 @@ async function initPyodide() {
   await pyodide.runPythonAsync(P5_MODULE_SRC);
   await pyodide.runPythonAsync(INPUT_OVERRIDE_SRC);
   await pyodide.runPythonAsync(SPEECH_MODULE_SRC);
+  await pyodide.runPythonAsync(MUSIC_MODULE_SRC);
   await pyodide.runPythonAsync(INPUT_GENERATOR_SRC);
   pyodideReady = true;
   document.getElementById('status-dot').classList.add('ready');
@@ -1742,8 +1883,10 @@ async function runCode() {
   clearConsole();
   stopSpeechIfSpeaking();
   unlockSpeech();
+  window._pydeMusicStop();
 
   const code = editor.getValue();
+  if (/\bmusic\b/.test(code)) unlockMusic();
   const isTurtle = /\bimport\s+turtle\b|\bfrom\s+turtle\s+import\b/.test(code);
   const isP5 = !isTurtle && (/\bimport\s+p5\b|\bfrom\s+p5\s+import\b/.test(code) || /def\s+draw\s*\(\s*\)\s*:/.test(code));
 
@@ -1835,6 +1978,7 @@ document.getElementById('new-btn').addEventListener('click', () => {
   if (!confirm('Start a new, blank program? This replaces the current code and input file.')) return;
   if (currentP5Instance) { currentP5Instance.remove(); currentP5Instance = null; }
   stopSpeechIfSpeaking();
+  window._pydeMusicStop();
   editor.setValue('');
   document.getElementById('filename-input').value = 'program.py';
   document.getElementById('vfile-name').value = 'input.txt';
