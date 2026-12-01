@@ -102,6 +102,7 @@
     font-size:var(--editor-font-size,14px); line-height:1.45;
   }
   #console-output .stderr{ color:var(--red); }
+  #console-output .hint{ color:var(--comment); font-style:italic; }
   #console-output .stdout{ color:var(--fg); }
   .console-inline-input{
     background:transparent; border:none; border-bottom:1px solid var(--purple);
@@ -1259,13 +1260,25 @@ window._pydeNote = function (freq, secs) {
   env.connect(_musicGain);
   osc.start(start);
   osc.stop(start + secs + 0.01);
+  osc._pydeStart = start;
   _musicVoices.add(osc);
   osc.onended = () => { _musicVoices.delete(osc); osc.disconnect(); env.disconnect(); };
 };
+/* Returns how many of the notes it cancelled hadn't started playing yet, so a
+   program calling music.stop() right after queueing a tune can be told that
+   it just silenced the whole thing. */
 window._pydeMusicStop = function () {
-  _musicVoices.forEach(osc => { try { osc.stop(); } catch (e) { /* already stopped */ } });
+  const now = _audioCtx ? _audioCtx.currentTime : 0;
+  let notYetPlayed = 0;
+  _musicVoices.forEach(osc => {
+    if (osc._pydeStart > now) notYetPlayed++;
+    try { osc.stop(); } catch (e) { /* already stopped */ }
+  });
+  _musicVoices.clear(); // everything is stopped now - don't rely on each note's "ended" event to forget it
   _musicNext = 0;
+  return notYetPlayed;
 };
+window._pydeMusicHint = function (msg) { appendConsole(msg, 'hint'); };
 window._pydeMusicWave = function (name) { _musicWave = name; };
 window._pydeMusicVolume = function (v) {
   _musicVol = v;
@@ -1347,7 +1360,13 @@ def _pyde_music_volume(level):
     _js._pydeMusicVolume(float(level))
 
 def _pyde_music_stop():
-    _js._pydeMusicStop()
+    cancelled = int(_js._pydeMusicStop())
+    if cancelled:
+        _js._pydeMusicHint(
+            "music.stop() cancelled %d note%s that hadn't played yet. Notes are queued instantly and play in the background, "
+            "so stop() cuts the tune off - leave it out to let the tune finish."
+            % (cancelled, "" if cancelled == 1 else "s")
+        )
 
 _pyde_music_funcs = {
     'note': _pyde_music_note, 'tone': _pyde_music_tone, 'rest': _pyde_music_rest,
