@@ -1158,6 +1158,70 @@ def _ide_input(prompt=''):
 builtins.input = _ide_input
 `;
 
+/* Text-to-speech: the Web Speech API's speechSynthesis, exposed to Python as
+   `import speech`. say() only queues - it returns straight away and the
+   browser talks in the background while the program carries on, so several
+   say() calls just speak one after another. */
+const _hasSpeech = 'speechSynthesis' in window;
+if (_hasSpeech) speechSynthesis.getVoices(); // Chrome loads the voice list lazily
+window._pydeSay = function (text, rate, pitch, voiceName, lang) {
+  if (!_hasSpeech) throw new Error('Text-to-speech is not supported in this browser');
+  const u = new SpeechSynthesisUtterance(text);
+  u.rate = rate;
+  u.pitch = pitch;
+  if (lang) u.lang = lang;
+  if (voiceName) {
+    const voices = speechSynthesis.getVoices();
+    const wanted = String(voiceName).toLowerCase();
+    const match = voices.find(v => v.name.toLowerCase().includes(wanted));
+    if (match) u.voice = match;
+    else if (voices.length) throw new Error('No voice matching "' + voiceName + '" - try speech.voices()');
+  }
+  speechSynthesis.speak(u);
+};
+window._pydeSpeechStop = function () { if (_hasSpeech) speechSynthesis.cancel(); };
+window._pydeVoices = function () {
+  return _hasSpeech ? speechSynthesis.getVoices().map(v => v.name + ' (' + v.lang + ')') : [];
+};
+/* iOS only lets speech start from inside a tap, so the first Run click makes a
+   silent utterance to unlock it for the programs that run afterwards. */
+let _speechUnlocked = false;
+function unlockSpeech() {
+  if (_speechUnlocked || !_hasSpeech) return;
+  _speechUnlocked = true;
+  const u = new SpeechSynthesisUtterance(' ');
+  u.volume = 0;
+  speechSynthesis.speak(u);
+}
+function stopSpeechIfSpeaking() {
+  if (_hasSpeech && (speechSynthesis.speaking || speechSynthesis.pending)) speechSynthesis.cancel();
+}
+const SPEECH_MODULE_SRC = `
+import sys, types
+import js as _js
+
+def _pyde_speech_say(text, rate=1.0, pitch=1.0, voice=None, lang=None):
+    _js._pydeSay(str(text), float(rate), float(pitch), voice, lang)
+
+def _pyde_speech_stop():
+    _js._pydeSpeechStop()
+
+def _pyde_speech_voices():
+    return list(_js._pydeVoices().to_py())
+
+_pyde_speech_say.__name__ = 'say'
+_pyde_speech_stop.__name__ = 'stop'
+_pyde_speech_voices.__name__ = 'voices'
+
+_pyde_speech_mod = types.ModuleType('speech')
+_pyde_speech_mod.say = _pyde_speech_say
+_pyde_speech_mod.speak = _pyde_speech_say
+_pyde_speech_mod.stop = _pyde_speech_stop
+_pyde_speech_mod.voices = _pyde_speech_voices
+_pyde_speech_mod.__all__ = ['say', 'speak', 'stop', 'voices']
+sys.modules['speech'] = _pyde_speech_mod
+`;
+
 /* Non-blocking input(): rewrites input() calls into `yield` points and runs
    the script as a generator, so JS can drive it and show an inline text box
    in the console at each pause instead of a popup.
@@ -1487,6 +1551,7 @@ async function initPyodide() {
   pyodide.setStdin({ stdin: () => (window.prompt('Input:') || '') + '\n' });
   await pyodide.runPythonAsync(P5_MODULE_SRC);
   await pyodide.runPythonAsync(INPUT_OVERRIDE_SRC);
+  await pyodide.runPythonAsync(SPEECH_MODULE_SRC);
   await pyodide.runPythonAsync(INPUT_GENERATOR_SRC);
   pyodideReady = true;
   document.getElementById('status-dot').classList.add('ready');
@@ -1675,6 +1740,8 @@ async function runCode() {
   isRunning = true;
   runBtn.disabled = true;
   clearConsole();
+  stopSpeechIfSpeaking();
+  unlockSpeech();
 
   const code = editor.getValue();
   const isTurtle = /\bimport\s+turtle\b|\bfrom\s+turtle\s+import\b/.test(code);
@@ -1767,6 +1834,7 @@ document.getElementById('upload-input').addEventListener('change', (e) => {
 document.getElementById('new-btn').addEventListener('click', () => {
   if (!confirm('Start a new, blank program? This replaces the current code and input file.')) return;
   if (currentP5Instance) { currentP5Instance.remove(); currentP5Instance = null; }
+  stopSpeechIfSpeaking();
   editor.setValue('');
   document.getElementById('filename-input').value = 'program.py';
   document.getElementById('vfile-name').value = 'input.txt';
